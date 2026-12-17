@@ -116,11 +116,39 @@ export default {
 @import '@/styles/transition.sass'
 .search-results-main
   .action-button-holder
-    margin: -2.5rem 0 1rem // bring button row inline with title without having to pass too much into EntityTable
+    margin: 0 0 1rem
     display: flex
-    justify-content: flex-end
-    column-gap: 0.5rem
-    button
+    flex-wrap: wrap
+    align-items: center
+    gap: .5rem
+  :deep(.table-container .content .pagination)
+    display: flex
+    flex-wrap: wrap
+    gap: .6rem 1rem
+    margin: 0
+    padding-inline: 0
+    .select
+      margin-right: auto
+  @media (max-width: 72rem)
+    :deep(.table-container .content .pagination)
+      gap: .5rem
+      justify-content: space-between
+      .select
+        flex-basis: 100%
+  @media (max-width: 36rem)
+    :deep(.reaction-container .row .info)
+      grid-template-columns: minmax(0, 1fr)
+      .col.full
+        grid-column: 1
+    :deep(.table-container .content .pagination)
+      font-size: .9rem
+      gap: .25rem
+      .paginav
+        column-gap: .15rem
+  @media (max-width: 26rem)
+    :deep(.table-container .content .pagination)
+      .first, .last
+        display: none
   .reaction-container
     text-decoration: none
     .row
@@ -180,11 +208,5 @@ export default {
           transform: translateY(0)
         10%
           transform: translateY(-10px)
-  @media (max-width: 1000px)
-    margin-top: 2.5rem
-    .action-button-holder
-      margin: 0 0 1rem
-      justify-content: flex-start
-      flex-wrap: wrap
 
 </style>

@@ -35,7 +35,7 @@ export default {
 
 <template lang="pug">
 #main-container(
-  :class='{ "full-height": noHeaderFooter, "reaction-page": $route.name === "reaction-view", "responsive-page": $route.name === "advanced-search" }'
+  :class='{ "full-height": noHeaderFooter, "reaction-page": $route.name === "reaction-view", "responsive-page": ["search", "advanced-search"].includes($route.name) }'
 )
   HeaderNav(v-if='!noHeaderFooter')
   router-view
