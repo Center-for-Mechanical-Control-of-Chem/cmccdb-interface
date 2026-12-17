@@ -40,9 +40,35 @@ class UploadTests(unittest.TestCase):
         self.app = flask.Flask(__name__)
         self.app.register_blueprint(edit.bp)
         self.client = self.app.test_client()
-        self.dataset = dataset_pb2.Dataset(dataset_id="cmcc_dataset-abc123", name="Upload fixture")
-        self.reaction = self.dataset.reactions.add(reaction_id="cmcc-reaction-upload")
-        self.reaction.outcomes.add().analyses["spectrum"].data["image"].url = "abc123_plot.png"
+        environment = patch.dict(os.environ, {
+            "CMCCDB_SOURCE_WORKBOOK_DIR": str(self.root / "source-workbooks"),
+            "CMCCDB_DEV_BACKEND": "false", "CMCCDB_DEV_FRONTEND": "false",
+            "CMCCDB_DISABLE_GITHUB_BACKUPS": "false",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.token = "a" * 32
+        self.dataset = dataset_pb2.Dataset(dataset_id="cmcc_dataset-" + self.token, name="Upload fixture")
+        self.reaction = self.dataset.reactions.add(reaction_id="cmcc-" + "b" * 32)
+        created = self.reaction.provenance.record_created
+        created.time.value = "2026-10-08T00:00:00+0000"
+        created.person.name = "Upload fixture"
+        created.person.email = "fixture@example.invalid"
+        self.component = self.reaction.inputs["input"].components.add(reaction_role="REACTANT")
+        self.component.identifiers.add(type="NAME", value="Fixture input")
+        self.component.amount.mass.value = 1
+        self.component.amount.mass.units = self.component.amount.mass.GRAM
+        outcome = self.reaction.outcomes.add()
+        self.product = outcome.products.add(reaction_role="PRODUCT")
+        self.product.identifiers.add(type="NAME", value="Fixture product")
+        self.analysis = outcome.analyses["spectrum"]
+        self.analysis.type = self.analysis.XAS
+        self.aux_dir = Path("aux") / self.dataset.dataset_id
+
+    def external_plot(self):
+        # Explicitly request external file storage for the URL and retry tests.
+        self.analysis.data["image"].url = self.token + "_plot.png"
+        self.reaction.provenance.reaction_metadata["auxiliary_file:plot.png"].url = "plot.png"
 
     def post(self, attachments=(), dataset=None, serialized=False, query=None):
         dataset = dataset if dataset is not None else self.dataset
@@ -53,17 +79,27 @@ class UploadTests(unittest.TestCase):
                                 query_string=query or {"database": "staging", "perform_backup": "false"})
 
     def test_spreadsheet_style_link_is_rewritten_before_database_insert(self):
+        self.external_plot()
         response = self.post([("auxFile0", "plot.png", b"PNG contents")])
         self.assertEqual(response.status_code, 200)
         submitted = self.insert.call_args.args[0]
         url = submitted.reactions[0].outcomes[0].analyses["spectrum"].data["image"].url
-        self.assertEqual(url, "aux/cmcc_dataset-abc123/plot.png")
+        self.assertEqual(url, str(self.aux_dir / "plot.png"))
         self.assertEqual((self.temporary / url).read_bytes(), b"PNG contents")
         self.assertEqual(self.insert.call_args.kwargs, {"database_name": "staging"})
         restored = dataset_pb2.Dataset()
-        text_format.Parse((self.temporary / "aux/cmcc_dataset-abc123/.dataset.pbtxt").read_text(), restored)
+        text_format.Parse((self.temporary / self.aux_dir / ".dataset.pbtxt").read_text(), restored)
         self.assertEqual(restored, submitted)
         self.git_backup.assert_not_called()
+
+    def test_ordinary_plot_is_embedded_without_external_file_metadata(self):
+        self.analysis.data["image"].url = self.token + "_plot.png"
+        response = self.post([("auxFile0", "plot.png", b"PNG contents")])
+        self.assertEqual(response.status_code, 200, response.data)
+        reaction = self.insert.call_args.args[0].reactions[0]
+        self.assertEqual(reaction.outcomes[0].analyses["spectrum"].data["image"].bytes_value, b"PNG contents")
+        self.assertEqual(reaction.provenance.reaction_metadata["attachment:plot.png"].bytes_value, b"PNG contents")
+        self.assertFalse((self.temporary / "aux").exists())
 
     def test_binary_protobuf_upload_and_no_attachments(self):
         response = self.post(serialized=True)
@@ -72,10 +108,11 @@ class UploadTests(unittest.TestCase):
         self.assertFalse((self.temporary / "aux").exists())
 
     def test_all_nested_data_fields_and_encoded_filenames(self):
-        self.reaction.inputs["input"].components.add().features["plot"].url = "plot.png"
-        self.reaction.outcomes[0].products.add().features["plot"].url = "images/plot.png"
-        self.reaction.setup.automation_code["script"].url = "abc123_script.py"
-        self.reaction.observations.add().image.url = "abc123_plot.png"
+        self.external_plot()
+        self.component.features["plot"].url = "plot.png"
+        self.product.features["plot"].url = "images/plot.png"
+        self.reaction.setup.automation_code["script"].url = self.token + "_script.py"
+        self.reaction.observations.add().image.url = self.token + "_plot.png"
         self.reaction.provenance.reaction_metadata["raw"].url = "raw%20%23%3F.csv"
         self.reaction.provenance.reaction_metadata["external"].url = "https://example.org/plot.png"
         response = self.post([("auxFile0", "plot.png", b"png"), ("auxFile1", "script.py", b"code"),
@@ -83,33 +120,41 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         submitted = self.insert.call_args.args[0]
         urls = [data.url for data in auxiliary._data_messages(submitted) if data.WhichOneof("kind") == "url"]
-        self.assertEqual(urls.count("aux/cmcc_dataset-abc123/plot.png"), 4)
-        self.assertIn("aux/cmcc_dataset-abc123/" + quote("raw #?.csv", safe=""), urls)
+        self.assertEqual(urls.count(str(self.aux_dir / "plot.png")), 5)
+        self.assertIn(str(self.aux_dir / "script.py"), urls)
+        self.assertIn(str(self.aux_dir / quote("raw #?.csv", safe="")), urls)
         self.assertIn("https://example.org/plot.png", urls)
 
     def test_backup_flag_selects_persistent_or_temporary_storage(self):
+        self.external_plot()
         response = self.post([("auxFile0", "plot.png", b"png")], query={"perform_backup": "true"})
         self.assertEqual(response.status_code, 200)
-        self.assertTrue((self.backup / "aux/cmcc_dataset-abc123/plot.png").is_file())
+        self.assertTrue((self.backup / self.aux_dir / "plot.png").is_file())
         self.git_backup.assert_called_once()
         self.assertFalse(self.temporary.exists())
 
     def test_no_files_remain_after_failed_database_insert(self):
+        self.external_plot()
         self.insert.side_effect = RuntimeError("Database unavailable")
         response = self.post([("auxFile0", "plot.png", b"png")])
         self.assertEqual(response.status_code, 406)
-        self.assertFalse((self.temporary / "aux/cmcc_dataset-abc123").exists())
+        self.insert.assert_called_once()
+        self.assertIn("Database unavailable", response.json["message"])
+        self.assertFalse((self.temporary / self.aux_dir).exists())
 
     def test_existing_submission_is_never_overwritten(self):
+        self.external_plot()
         self.assertEqual(self.post([("auxFile0", "plot.png", b"first")]).status_code, 200)
         self.assertEqual(self.post([("auxFile0", "plot.png", b"second")]).status_code, 406)
-        self.assertEqual((self.temporary / "aux/cmcc_dataset-abc123/plot.png").read_bytes(), b"first")
+        self.assertEqual((self.temporary / self.aux_dir / "plot.png").read_bytes(), b"first")
         self.insert.assert_called_once()
 
     def test_unreferenced_attachment_is_rejected(self):
-        response = self.post([("auxFile0", "unlinked.png", b"png")])
+        self.external_plot()
+        response = self.post([("auxFile0", "plot.png", b"png"), ("auxFile1", "unlinked.png", b"png")])
         self.assertEqual(response.status_code, 406)
-        self.assertIn("url(filename)", response.json["message"])
+        self.assertIn("Data.url", response.json["message"])
+        self.assertIn("unlinked.png", response.json["message"])
         self.insert.assert_not_called()
         self.assertFalse((self.temporary / "aux").exists())
 
@@ -122,9 +167,10 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.post(query={"database": "staging"}).status_code, 200)
 
     def test_count_and_size_limits_are_enforced_before_processing(self):
-        response = self.post([("auxFiles", f"file{i}.png", b"png") for i in range(6)])
+        limit = auxiliary.MAX_AUXILIARY_FILES
+        response = self.post([("auxFiles", f"file{i}.png", b"png") for i in range(limit + 1)])
         self.assertEqual(response.status_code, 406)
-        self.assertIn("at most 5", response.json["message"])
+        self.assertIn(f"at most {limit}", response.json["message"])
         response = self.post([("auxFile0", "plot.png", b"p" * (auxiliary.MAX_FILE_BYTES + 1))])
         self.assertEqual(response.status_code, 406)
         self.assertIn("5 MB", response.json["message"])
@@ -139,9 +185,14 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(len(auxiliary.read_upload(storage)), auxiliary.MAX_FILE_BYTES)
 
     def test_bad_filenames_and_duplicates_are_rejected(self):
-        for name in ["../plot.png", "folder/plot.png", "folder\\plot.png", ".hidden", "C:plot.png"]:
+        # A quoted multipart filename needs two backslashes to deliver one.
+        with self.assertRaisesRegex(ValueError, "plain filenames"):
+            auxiliary.collect_uploads([FileStorage(stream=io.BytesIO(b"png"), filename=r"folder\plot.png")])
+        for name in ["../plot.png", "folder/plot.png", r"folder\\plot.png", ".hidden", "C:plot.png"]:
             with self.subTest(name=name):
-                self.assertEqual(self.post([("auxFile0", name, b"png")]).status_code, 406)
+                response = self.post([("auxFile0", name, b"png")])
+                self.assertEqual(response.status_code, 406)
+                self.assertIn("plain filenames", response.json["message"])
         response = self.post([("auxFile0", "plot.png", b"one"), ("auxFile1", "plot.png", b"two")])
         self.assertEqual(response.status_code, 406)
         self.assertIn("Duplicate", response.json["message"])
