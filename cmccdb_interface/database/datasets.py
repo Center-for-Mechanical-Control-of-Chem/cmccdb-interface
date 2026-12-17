@@ -38,9 +38,11 @@ def iter_data(message):
             yield from iter_data(value)
 
 def attach_auxiliary_files(dataset, files):
-    """Store attachments in protobuf Data so database exports retain their bytes."""
-    if not files:
+    """Keep legacy attachment bytes; explicitly linked extraction logs stay external."""
+    from . import auxiliary
+    if not files and not auxiliary.uses_external_log(dataset):
         return
+    files = files or {}
     check_upload_budget(0, files)
     if not dataset.reactions:
         raise ValueError('Auxiliary files require an embedded-reaction dataset')
@@ -49,6 +51,9 @@ def attach_auxiliary_files(dataset, files):
             raise ValueError('Auxiliary file names must be basenames')
         if len(body) > MAX_UPLOAD_BYTES:
             raise ValueError(f'Auxiliary file {name} exceeds 5 MB')
+    if auxiliary.uses_external_log(dataset):
+        auxiliary.bind_external_log(dataset, files)
+        return
     metadata = dataset.reactions[0].provenance.reaction_metadata
     for name in files:
         if 'attachment:' + name in metadata:

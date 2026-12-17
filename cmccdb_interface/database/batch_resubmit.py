@@ -12,6 +12,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from contextlib import contextmanager
 
 
@@ -169,14 +170,23 @@ def _prepare(folder, report_path, uploader_name, uploader_email, target):
             normalized.chmod(0o600)
             dataset = DatasetConstructor.enumerate_spreadsheet(normalized,
                 name=config.get('dataset_name'), default_name=path.stem,
-                id=identity.removeprefix('cmcc_dataset-'),
+                id=config.get('dataset_id', '').removeprefix('cmcc_dataset-') or None,
+                default_id=identity.removeprefix('cmcc_dataset-'),
                 optional_fields={'record_created': {'time': {'value': record['created_at']}, **contributor}})
             if not dataset.reactions:
                 raise ValueError('XLSX contribution has no reactions')
+            identity = dataset.dataset_id
+            if not re.fullmatch(r'cmcc_dataset-[0-9a-f]{32}', identity):
+                raise ValueError('Spreadsheet dataset ID must be cmcc_dataset- followed by 32 lowercase hex digits')
             datasets.attach_auxiliary_files(dataset, attachments)
+            from . import auxiliary
+            external = auxiliary.external_log_uploads(dataset, attachments)
+            external_urls = {'aux/' + dataset.dataset_id + '/' + quote(filename, safe='')
+                             for filename in external}
             for data in datasets.iter_data(dataset):
                 from urllib.parse import urlsplit
-                if data.WhichOneof('kind') == 'url' and not urlsplit(data.url).scheme:
+                if (data.WhichOneof('kind') == 'url' and not urlsplit(data.url).scheme
+                        and data.url not in external_urls and not auxiliary.review_report_reference(data.url)):
                     raise ValueError('Unresolved local file reference: ' + data.url)
             validations.validate_datasets({name: dataset})
             proto = dataset.SerializeToString(deterministic=True)
@@ -187,7 +197,14 @@ def _prepare(folder, report_path, uploader_name, uploader_email, target):
             artifact = artifacts / artifact_name
             artifact.write_bytes(proto)
             artifact.chmod(0o600)
-            entry.update(status='validated', dataset_id=identity, reactions=len(dataset.reactions),
+            if external:
+                external_dir = artifacts / (artifact_name + '.files')
+                external_dir.mkdir(mode=0o700, exist_ok=True)
+                for filename, content in external.items():
+                    (external_dir / filename).write_bytes(content)
+            entry.update(external_auxiliary_sha256={filename:hashlib.sha256(content).hexdigest()
+                                                   for filename,content in external.items()},
+                         status='validated', dataset_id=identity, reactions=len(dataset.reactions),
                          fingerprint=fingerprint, proto_sha256=proto_hash, artifact=artifact_name)
         except Exception as error:
             entry.update(error=str(error)[:4000], recommended_fix=recommendation(error))
@@ -252,7 +269,16 @@ def _apply(folder, report_path, uploader_name, uploader_email, target, database,
                     if hashlib.sha256(body).hexdigest() != entry['proto_sha256']:
                         raise ValueError('Compiled dataset artifact checksum mismatch')
                     expected = dataset_pb2.Dataset.FromString(body)
-                    with connection.begin(), Session(bind=connection) as session:
+                    from . import auxiliary
+                    external = {}
+                    for filename, checksum in entry.get('external_auxiliary_sha256', {}).items():
+                        if Path(filename).name != filename or "\\" in filename:
+                            raise ValueError('Invalid compiled auxiliary filename')
+                        content = (artifacts / (entry['artifact'] + '.files') / filename).read_bytes()
+                        if hashlib.sha256(content).hexdigest() != checksum:
+                            raise ValueError('Compiled auxiliary checksum mismatch: ' + filename)
+                        external[filename] = content
+                    with auxiliary.saved_uploads(expected, external, True), connection.begin(), Session(bind=connection) as session:
                         connection.execute(text("SET LOCAL lock_timeout='5s'"))
                         stored = session.scalar(select(Mappers.Dataset).where(Mappers.Dataset.dataset_id == expected.dataset_id))
                         status = 'already_present' if stored is not None else 'imported'

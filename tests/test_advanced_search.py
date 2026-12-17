@@ -172,6 +172,68 @@ class SearchTests(unittest.TestCase):
 
 
 
+class SearchCompositionTests(unittest.TestCase):
+    def test_or_unions_complete_groups_and_deduplicates(self):
+        query = Query.from_json({'$or': [
+            {'ReactionId': 'r1', 'DatasetID': 'dataset-fixture'},
+            {'ReactionId': 'r2', 'DatasetID': 'dataset-fixture'},
+            {'ReactionId': 'r2'},
+            {'ReactionId': 'r1', 'DatasetID': 'other-dataset'},
+        ]})
+        query.validate()
+        statement, parameters = query._statement()
+        self.assertEqual(statement.count('UNION'), 3)
+        self.assertEqual(statement.count('%s'), len(parameters))
+        with SearchTests().fixture() as connection:
+            rows = connection.execute(statement.replace('%s', '?'), parameters).fetchall()
+        self.assertEqual([row[1] for row in rows], ['r1', 'r2'])
+
+    def test_invalid_or_group_shapes_are_rejected(self):
+        for item in ({'$or': []}, {'$or': [{}]}, {'$or': [{'ReactionId': 'a'}, {}]},
+                     {'$or': [{'ReactionId': 'a'}] * 9}, {'$or': [[], {'ReactionId': 'b'}]},
+                     {'$or': [{'ReactionId': 'a'}, {'ReactionId': 'b'}], 'DatasetID': 'c'}):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                Query.from_json(item)
+
+    def test_mechanochemistry_filters_are_independently_optional_and_combined(self):
+        from cmccdb_interface.database.query import TreatmentQuery
+
+        query = TreatmentQuery(liquid_assisted='false', frequency_min='30', frequency_max='60',
+                               duration_min='1', ball_material='steel', jar_material='zirconia',
+                               number_of_balls='0')
+        query.validate()
+        statement, parameters = query._statement(10)
+        self.assertNotIn('ANY', statement)
+        self.assertIn('mc.liquid_assisted IS NOT DISTINCT FROM %s', statement)
+        self.assertIn('lower(mc.ball_material)', statement)
+        self.assertIn('lower(mc.cell_material)', statement)
+        self.assertIn('MechanochemistryConditions.frequency', statement)
+        self.assertIn('MechanochemistryConditions.duration', statement)
+        self.assertIn(' THEN 60', statement)
+        self.assertEqual(parameters, [False, 'steel', 'zirconia', 0, 1800., 3600., 60., 10])
+        self.assertEqual(statement.count('%s'), len(parameters))
+        self.assertEqual(statement.count(' AND '), 8)
+
+    def test_ranges_reject_reversed_nonfinite_and_noninteger_values(self):
+        from cmccdb_interface.database.query import TreatmentQuery, QueryException
+        for filters in ({'frequency_min': '20', 'frequency_max': '10'}, {'duration_min': 'NaN'},
+                        {'g_force_max': '-1'}, {'number_of_balls': '2.5'}, {'frequency_unit': 'ms'}):
+            with self.subTest(filters=filters), self.assertRaises(QueryException):
+                TreatmentQuery(**filters).validate()
+
+    def test_standard_route_builds_one_conditions_query_without_a_treatment(self):
+        from flask import Flask
+        from cmccdb_interface.client.search import build_query
+        from cmccdb_interface.database.query import TreatmentQuery
+        app = Flask(__name__)
+        with app.test_request_context('/api/query?limit=10&liquid_assisted=false&jar_material=oxide'):
+            commands, limit = build_query()
+        self.assertEqual(limit, 10)
+        self.assertIsInstance(commands[0], TreatmentQuery)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0]._statement()[1], [False, 'oxide'])
+
+
 class EndpointTests(unittest.TestCase):
     def setUp(self):
         import flask

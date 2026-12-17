@@ -1,463 +1,270 @@
-<!--
- Copyright 2023 Open Reaction Database Project Authors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
--->
-
 <script>
-import ModalKetcher from '@/components/ModalKetcher'
-import SearchItemList from './SearchItemList'
-import MultiRangeSlider from "multi-range-slider-vue"
+const treatments = {
+  BALL_MILL: "Ball milling",
+  TIP_ARRAY: "Tip array",
+  HAND_GRIND: "Hand grinding",
+  TWIN_SCREW: "Twin-screw extrusion",
+  ANVIL_CELL: "Anvil cell",
+  RESONANT_ACOUSTIC_MIXING: "Resonant acoustic mixing",
+  CUSTOM: "Other recorded treatment"
+}
+const ranges = [
+  {key: "frequency", label: "Frequency or rotation speed"},
+  {key: "duration", label: "Treatment duration (min)"},
+  {key: "g_force", label: "Acceleration (g)"}
+]
+const materials = [
+  {key: "ball_material", label: "Ball material"},
+  {key: "jar_material", label: "Jar or cell material"},
+  {key: "model_name", label: "Equipment model"}
+]
+const reactionFields = [
+  {key: "reaction_ids", label: "Reaction ID"},
+  {key: "reaction_smarts", label: "Reaction SMARTS"}
+]
+const datasetFields = [
+  {key: "dataset_ids", label: "Dataset ID"},
+  {key: "dois", label: "Publication DOI"}
+]
+const percentages = [
+  {key: "yield", label: "Yield (%)"},
+  {key: "conversion", label: "Conversion (%)"}
+]
+const lookupIds = ["reaction_ids", "dataset_ids", "dois", "treatment_type"]
+const fields = [
+  ...reactionFields, ...datasetFields, ...materials, "treatment_type", "liquid_assisted", "number_of_balls",
+  ...[...ranges, ...percentages].flatMap(({key}) =>
+    percentages.some(field => field.key === key) ? ["min_" + key, "max_" + key] : [key + "_min", key + "_max"])
+].map(field => typeof field === "string" ? field : field.key)
 
 export default {
-  components: {
-    ModalKetcher,
-    SearchItemList,
-    MultiRangeSlider,
-  },
   emits: ["searchOptions"],
   data() {
     return {
-      test: null,
-      showReagentOptions: false,
-      showReactionOptions: false,
-      showDatasetOptions: false,
-      showMechanoOptions: false,
-      reagentOptions: {
-        reactants: [],
-        products: [],
-        matchMode: "exact",
-        useStereochemistry: false,
-        similarityThreshold: 0.5,
-      },
-      reactionOptions: {
-        reactionIds: [],
-        reactionSmarts: [],
-        min_yield: 50,
-        max_yield: 100,
-        min_conversion: 50,
-        max_conversion: 100
-      },
-      datasetOptions: {
-        datasetIds: [],
-        DOIs: []
-      },
-      mechanoOptions: {
-        treatmentType: []
-      },
-      searchParams: {
-        limit: 100
-      },
-      showKetcherModal: false,
-      ketcherModalSmile: 0,
-      ketcherModalSet: "reactants",
-      matchModes: ["exact", "similar", "substructure"]
+      treatments, ranges, materials, reactionFields, datasetFields, percentages,
+      components: {input: [], output: []},
+      matchMode: "exact",
+      useStereochemistry: false,
+      similarity: 0.5,
+      values: {},
+      frequencyUnit: "HERTZ",
+      limit: "100",
+      error: "",
+      sections: {},
     }
   },
-  computed: {
-    defaultQuery() {
-      return this.$route.query
-    },
-    simThresholdDisplay() {
-      let trailingZeros = ""
-      const simThresh = this.reagentOptions.similarityThreshold.toString()
-      if (simThresh.length < 2)
-        trailingZeros = ".00"
-      else if (simThresh.length < 4)
-        trailingZeros = "0"
-      return simThresh+trailingZeros
+  watch: {
+    "$route.query": {
+      immediate: true,
+      handler(query) {
+        this.values = Object.fromEntries(fields.map(key => [key, String(query[key] ?? "")]))
+        this.components = {input: [], output: []}
+        this.matchMode = "exact"
+        for (const component of [].concat(query.component || [])) {
+          const [pattern, target, mode] = String(component).split(";")
+          if (target in this.components) {
+            this.components[target].push(pattern)
+            this.matchMode = mode
+          }
+        }
+        this.useStereochemistry = String(query.use_stereochemistry) === "true"
+        this.similarity = Number(query.similarity) || 0.5
+        this.frequencyUnit = query.frequency_unit === "RPM" ? "RPM" : "HERTZ"
+        this.limit = String(query.limit || "100")
+        this.error = ""
+        this.sections = {
+          mechanochemistry: true,
+          components: Boolean(this.components.input.length || this.components.output.length),
+          reactions: [...reactionFields.map(field => field.key), "min_yield", "max_yield", "min_conversion", "max_conversion"]
+            .some(key => this.values[key] !== ""),
+          datasets: datasetFields.some(field => this.values[field.key] !== "")
+        }
+      }
     }
   },
   methods: {
-    openKetcherModal(componentSet, idx) {
-      this.ketcherModalSmile = idx
-      this.ketcherModalSet = componentSet
-      this.showKetcherModal = true
-    },
-    emitSearchOptions() {
-      const allComponents = [...this.reagentOptions.reactants, ...this.reagentOptions.products]
-                              .map(component => ({...component, matchMode: this.reagentOptions.matchMode}))
-
-      const searchOptions = {
-        reagent: {
-          reagents: allComponents,
-          useStereochemistry: this.reagentOptions.useStereochemistry,
-          similarityThreshold: this.reagentOptions.similarityThreshold
-        },
-        reaction: this.reactionOptions,
-        dataset: this.datasetOptions,
-        general: this.searchParams,
-        mechano: this.mechanoOptions
+    submit() {
+      this.error = ""
+      const params = Object.fromEntries(Object.entries(this.values)
+        .map(([key, value]) => [key, String(value).trim()])
+        .filter(([, value]) => value !== ""))
+      if (lookupIds.some(key => params[key]?.includes(","))) {
+        this.error = "Choose one value per field. Use Advanced Search to match alternatives."
+        return
       }
-      this.$emit('searchOptions', searchOptions)
-    },
-    setDefaultValues() {
-      const q = this.defaultQuery
-      
-      // reagent options
-      if (q.component?.length) {
-        if (Array.isArray(q.component))
-          q.component.forEach(comp => { this.addCompToOptions(comp) })
-        else
-          this.addCompToOptions(q.component)
-        this.reagentOptions.useStereochemistry = q.use_stereochemistry || false
-        this.reagentOptions.similarityThreshold = Number(q.similarity) || 0.5
-        this.showReagentOptions = true
+      for (const {key, label} of [...this.ranges, ...this.percentages]) {
+        const [min, max] = this.percentages.some(field => field.key === key)
+          ? [params["min_" + key], params["max_" + key]]
+          : [params[key + "_min"], params[key + "_max"]]
+        if (min !== undefined && max !== undefined && Number(min) > Number(max)) {
+          this.error = `${label} minimum must be at most the maximum.`
+          return
+        }
       }
-
-      // dataset options
-      this.datasetOptions.datasetIds = q.dataset_ids?.split(",") || []
-      this.datasetOptions.DOIs = q.dois?.split(",") || []
-      if (this.datasetOptions.datasetIds.length || this.datasetOptions.DOIs.length) 
-        this.showDatasetOptions = true
-
-      // reaction options
-      this.reactionOptions.reactionIds = q.reaction_ids?.split(",") || []
-      this.reactionOptions.reactionSmarts = q.reaction_smarts?.split(",") || []
-      this.reactionOptions.min_yield = Number(q.min_yield) || 0
-      this.reactionOptions.max_yield = Number(q.max_yield) || 100
-      this.reactionOptions.min_conversion = Number(q.min_conversion) || 0
-      this.reactionOptions.max_conversion = Number(q.max_conversion) || 100
-      if (this.reactionOptions.reactionIds.length || this.reactionOptions.reactionSmarts.length || this.reactionOptions.yield !== 50 || this.reactionOptions.conversion !== 50) 
-        this.showReactionOptions = true
-
-      
-      // general search params
-      this.mechanoOptions.treatmentTypes = q.treatment_type?.split(",") || []
-      this.mechanoOptions.liquidAssisted = q.liquid_assisted || false
-      if (this.mechanoOptions.treatmentTypes || this.mechanoOptions.liquidAssisted) 
-        this.showMechanoOptions = true
-
-      // general search params
-      this.searchParams.limit = q.limit || 100
-    },
-    addCompToOptions (comp) {
-      const compArray = comp.split(";")
-      const compType = compArray[1] == "input" ? "reactants" : "products"
-      this.reagentOptions.matchMode = compArray[2]
-      this.reagentOptions[compType].push({smileSmart: compArray[0].replaceAll("%3D","="), source: compArray[1], matchMode: compArray[2]})
-    },
-    updateYield (e) {
-      this.reactionOptions.min_yield = e.minValue
-      this.reactionOptions.max_yield = e.maxValue
-    },
-    updateConversion (e) {
-      this.reactionOptions.min_conversion = e.minValue
-      this.reactionOptions.max_conversion = e.maxValue
-    },
-    updateMechTreatment (e) {
-      this.mechanoOptions.treatmentTypes = e.treatment_type
-      this.mechanoOptions.liquidAssisted = e.liquid_assisted
+      for (const {key} of this.percentages) {
+        if (params["min_" + key] !== undefined || params["max_" + key] !== undefined) {
+          params["min_" + key] ??= "0"
+          params["max_" + key] ??= "100"
+        }
+      }
+      if (params.frequency_min !== undefined || params.frequency_max !== undefined) {
+        params.frequency_unit = this.frequencyUnit
+      }
+      const component = Object.entries(this.components).flatMap(([target, patterns]) =>
+        patterns.map(pattern => pattern.trim()).filter(Boolean)
+          .map(pattern => `${pattern};${target};${this.matchMode}`))
+      if (component.length) {
+        params.component = component
+        if (this.useStereochemistry) params.use_stereochemistry = "true"
+        if (this.matchMode === "similar") params.similarity = this.similarity
+      }
+      this.$emit("searchOptions", {...params, limit: this.limit || "100"})
     }
-  },
-  mounted() {
-    this.setDefaultValues()
   }
 }
 </script>
 
 <template lang="pug">
-.search-options
-  .options-title(
-    @click='showReagentOptions = !showReagentOptions'
-    :class='showReagentOptions ? "" : "closed"'
-  ) 
-    span Components
-    i.material-icons expand_less
-  transition(name="expand")
-    #searchByReagent.options-container(
-      v-if='showReagentOptions'
-    )
-      .section
-      .subtitle 
-        .tabs
-          .tab.capitalize(
-            v-for='mode in matchModes'
-            @click='reagentOptions.matchMode = mode'
-            :class='reagentOptions.matchMode === mode ? "selected" : ""'
-          ) {{mode}}
-      .section
-        .subtitle General Options
-        .general.options
-          label(for='stereo') Use Stereochemistry
-          input#stereo(
-            type='checkbox'
-            v-model='reagentOptions.useStereochemistry'
-          )
-          template(v-if='reagentOptions.matchMode === "similar"')
-            label(for='similarity') Similarity Threshold
-            .slider-input
-              .value {{simThresholdDisplay}}
-              input#similarity(
-                type='range'
-                min="0.1"
-                max="1.0"
-                step="0.01"
-                v-model='reagentOptions.similarityThreshold'
-              )
-      .section
-        .subtitle Reactants & Reagents
-        .reagent.options
-          template(v-for='(reactant, idx) in reagentOptions.reactants')
-            //- .draw
-            //-   button(@click='openKetcherModal("reactants", idx)')
-            //-     i.material-icons draw
-            .field.long 
-              input(
-                type='text'
-                v-model='reactant.smileSmart'
-              )
-            .delete
-              button(@click='reagentOptions.reactants.splice(idx,1)')
-                i.material-icons delete
-          .copy(v-if='!reagentOptions.reactants.length') No components
-          #add-component
-            button(
-              type='button' 
-              @click='this.reagentOptions.reactants.push({smileSmart: "", source: "input"})'
-            )
-              i.material-icons add
-              |  Add Component
-      .section
-        .subtitle Products
-        .reagent.options
-          template(v-for='(product, idx) in reagentOptions.products')
-            //- .draw
-            //-   button(@click='openKetcherModal("products", idx)')
-            //-     i.material-icons draw
-            .field.long 
-              input(
-                type='text'
-                v-model='product.smileSmart'
-              )
-            .delete
-              button(@click='reagentOptions.products.splice(idx,1)')
-                i.material-icons delete
-          .copy(v-if='!reagentOptions.products.length') No components
-          #add-component
-            button(
-              type='button' 
-              @click='this.reagentOptions.products.push({smileSmart: "", source: "output"})'
-            )
-              i.material-icons add
-              |  Add Component
-  .options-title(
-    @click='showReactionOptions = !showReactionOptions'
-    :class='showReactionOptions ? "" : "closed"'
-  ) 
-    span Reactions
-    i.material-icons expand_less
-  transition(name="expand")
-    #searchByReaction.options-container(
-      v-if='showReactionOptions'
-    )
-      SearchItemList(
-        title='Reaction IDs'
-        :itemList.sync='reactionOptions.reactionIds'
-      )
-      SearchItemList(
-        title='Reaction SMARTS'
-        :itemList.sync='reactionOptions.reactionSmarts'
-      )
-      .slider-input.multi
-        label(for='yield') Yield
-        .value {{reactionOptions.min_yield}}% - {{reactionOptions.max_yield}}%
-        MultiRangeSlider(
-          baseClassName="multi-range-slider"
-          :miin='0'
-          :max='100'
-          :step='1'
-          :ruler='false'
-          :label='false'
-          :minValue='reactionOptions.min_yield'
-          :maxValue='reactionOptions.max_yield'
-          @input='updateYield'
-        )
-      .slider-input.multi
-        label(for='yield') Conversion
-        .value {{reactionOptions.min_conversion}}% - {{reactionOptions.max_conversion}}%
-        MultiRangeSlider(
-          baseClassName="multi-range-slider"
-          :miin='0'
-          :max='100'
-          :step='1'
-          :ruler='false'
-          :label='false'
-          :minValue='reactionOptions.min_conversion'
-          :maxValue='reactionOptions.max_conversion'
-          @input='updateConversion'
-        )
-  .options-title(
-    @click='showMechanoOptions = !showMechanoOptions'
-    :class='showMechanoOptions ? "" : "closed"'
-  ) 
-    span Mechanochemistry
-    i.material-icons expand_less
-  transition(name="expand")
-    #searchByMechano.options-container(
-      v-if='showMechanoOptions'
-    )
-      .section
-        .subtitle Treatment Type
-        .general.options
-          select#treatment(
-            type='selected'
-            v-model='mechanoOptions.treatmentTypes'
-            style="width:90%"
-            multiple
-          )
-            option(value="BALL_MILL") Ball Milling
-            option(value="TIP_ARRAY") Tip Array
-            option(value="HAND_GRIND") Hand Grinding
-            option(value="TWIN_SCREW") Twin Screw
-  .options-title(
-    @click='showDatasetOptions = !showDatasetOptions'
-    :class='showDatasetOptions ? "" : "closed"'
-  ) 
-    span Datasets
-    i.material-icons expand_less
-  transition(name="expand")
-    #searchByDataset.options-container(
-      v-if='showDatasetOptions'
-    )
-      SearchItemList(
-        title='Dataset IDs'
-        :itemList.sync='datasetOptions.datasetIds'
-      )
-      SearchItemList(
-        title='DOIs'
-        :itemList.sync='datasetOptions.DOIs'
-      )
-  #searchParameters.options-title Search Parameters
-  .options-container
-    .section
-      label(for='limit') Result Limit 
-      input#limit(
-        type='number'
-        min='0' 
-        v-model='searchParams.limit'  
-      )
-    .search-button
-      button(
-        @click='emitSearchOptions'
-      )
-        b Search
-ModalKetcher(
-  v-if='showKetcherModal'
-  :smiles='reagentOptions[ketcherModalSet][ketcherModalSmile].smileSmart'
-  @updateSmiles='(newSmiles) => reagentOptions[ketcherModalSet][ketcherModalSmile].smileSmart = newSmiles'
-  @closeModal='showKetcherModal = false'
-)
+form.search-options(@submit.prevent="submit")
+  details(:open="sections.mechanochemistry")
+    summary Mechanochemistry
+    .fields
+      label
+        span Treatment type
+        select(v-model="values.treatment_type")
+          option(value="") Any treatment
+          option(v-if="values.treatment_type && !treatments[values.treatment_type]" :value="values.treatment_type") {{ values.treatment_type }}
+          option(v-for="(label, value) in treatments" :key="value" :value="value") {{ label }}
+      label
+        span Liquid-assisted grinding
+        select(v-model="values.liquid_assisted")
+          option(value="") Any
+          option(value="true") Yes
+          option(value="false") No
+      fieldset.range(v-for="range in ranges" :key="range.key" :class="{ 'has-unit': range.key === 'frequency' }")
+        legend {{ range.label }}
+        label
+          span Minimum
+          input(type="number" step="any" min="0" v-model="values[range.key + '_min']")
+        label
+          span Maximum
+          input(type="number" step="any" min="0" v-model="values[range.key + '_max']")
+        label(v-if="range.key === 'frequency'")
+          span Units
+          select(v-model="frequencyUnit")
+            option(value="HERTZ") Hz
+            option(value="RPM") RPM
+      label(v-for="field in materials" :key="field.key")
+        span {{ field.label }}
+        input(type="text" maxlength="200" v-model="values[field.key]")
+      label
+        span Number of balls
+        input(type="number" min="0" max="2147483647" step="1" v-model="values.number_of_balls")
+  details(:open="sections.components")
+    summary Components
+    .fields
+      label
+        span Match mode
+        select(v-model="matchMode")
+          option(value="exact") Exact
+          option(value="similar") Similar
+          option(value="substructure") Substructure
+      label.checkbox
+        input(type="checkbox" v-model="useStereochemistry")
+        span Use stereochemistry
+      label(v-if="matchMode === 'similar'")
+        span Similarity threshold
+        input(type="number" min="0.1" max="1" step="0.01" v-model="similarity")
+      fieldset.component-list(v-for="(label, target) in {input: 'Reactants and reagents', output: 'Products'}" :key="target")
+        legend {{ label }}
+        .component-row(v-for="(pattern, index) in components[target]" :key="index")
+          input(type="text" v-model="components[target][index]" :aria-label="label + ' SMILES ' + (index + 1)" autocomplete="off")
+          button(type="button" @click="components[target].splice(index, 1)" :aria-label="'Remove ' + label + ' ' + (index + 1)") Remove
+        button(type="button" @click="components[target].push('')") {{ target === "input" ? "Add reactant or reagent" : "Add product" }}
+  details(:open="sections.reactions")
+    summary Reactions
+    .fields
+      label(v-for="field in reactionFields" :key="field.key")
+        span {{ field.label }}
+        input(type="text" v-model="values[field.key]")
+      fieldset.range(v-for="range in percentages" :key="range.key")
+        legend {{ range.label }}
+        label
+          span Minimum
+          input(type="number" min="0" max="100" step="any" v-model="values['min_' + range.key]")
+        label
+          span Maximum
+          input(type="number" min="0" max="100" step="any" v-model="values['max_' + range.key]")
+  details(:open="sections.datasets")
+    summary Datasets
+    .fields
+      label(v-for="field in datasetFields" :key="field.key")
+        span {{ field.label }}
+        input(type="text" v-model="values[field.key]")
+  .submit-row
+    label
+      span Result limit
+      input(type="number" min="1" max="1000" step="1" v-model="limit")
+    button.search-button(type="submit") Search
+  p.error(v-if="error" role="alert") {{ error }}
 </template>
 
 <style lang="sass" scoped>
-@import '@/styles/vars'
-@import '@/styles/transition'
-@import '@/styles/tabs'
+@import '@/styles/vars.sass'
 .search-options
-  min-height: 90vh
-  .options-title
-    font-size: 1.5rem
-    font-weight: 700
-    cursor: pointer
-    padding: 0.5rem 1rem
-    border-top-left-radius: 0.25rem
-    border-top-right-radius: 0.25rem
-    margin-top: 1rem
-    color: white
-    background-color: $bg-primary
-    display: flex
-    align-content: center
-    justify-content: space-between
-    width: 100%
-    box-sizing: border-box
-    transition: 0.25s
-    i
-      font-size: 2rem
-      transition: 0.25s
-    &.closed
-      border-radius: 0.25rem
-      i
-        transform: rotate(180deg)
-    &:first-child
-      margin-top: 0
-    &#searchParameters
-      cursor: default
-  .options-container
-    background-color: white
-    border-bottom-left-radius: 0.25rem
-    border-bottom-right-radius: 0.25rem
-    padding: 1rem
-    margin-bottom: 1rem
-    display: grid
-    row-gap: 1rem
+  display: grid
+  gap: .75rem
+  details
     border: 1px solid $medgrey
-    .subtitle
-      font-size: 1.25rem
-      font-weight: 700
-      margin-bottom: 0.5rem
-    .options
-      margin-left: 1rem
-    button
-      display: flex
-      align-items: center
-      i
-        font-size: 1.1rem
-    input, select
-      font-size: 1rem
-    .search-button
-      grid-column: 1 / 2
-      margin-top: 1rem
-      button
-        font-size: 1.2rem
-        padding: 0.5rem 1rem
-  #searchByReagent
-    .reagent.options
-      display: grid
-      grid-template-columns: auto 1fr auto
-      column-gap: 1rem
-      row-gap: 0.5rem
-      align-items: center
-      .label
-        font-size: 1.1rem
-      #add-component, .copy
-        grid-column: 1 / 3
-      .field.long
-        min-width: 250px
-        input
-          width: 95%
-    .general.options
-      display: grid
-      grid-template-columns: auto 1fr
-      column-gap: 1rem
-      row-gap: 0.5rem
-      input
-        max-width: 15px
-        text-align: center
-      .slider-input
-        display: flex
-        column-gap: 0.5rem
-        #similarity
-          // width: 8rem
-          max-width: 8rem
-  #searchByReaction
-    .slider-input
-      display: grid
-      grid-template-columns: 10rem 2.5rem 1fr
-      column-gap: 0.5rem
-      .value
-        text-align: right
-      &.multi
-        grid-template-columns: 4rem 6rem 1fr
-        align-items: center
+    border-radius: .35rem
+    overflow: hidden
+  summary
+    cursor: pointer
+    padding: .65rem .8rem
+    font-weight: 700
+    background: #f5f6f7
+  .fields
+    display: grid
+    gap: .75rem
+    padding: .8rem
+  label
+    min-width: 0
+    display: grid
+    gap: .2rem
+  .checkbox
+    display: flex
+    align-items: center
+    gap: .45rem
+  input:not([type=checkbox]), select
+    box-sizing: border-box
+    width: 100%
+    min-width: 0
+    padding: .4rem
+    font: inherit
+  fieldset
+    min-width: 0
+    padding: 0
+    margin: 0
+    border: 0
+  legend
+    font-weight: 600
+    margin-bottom: .2rem
+    padding: 0
+  .range, .component-list
+    display: grid
+    gap: .45rem
+  .range
+    grid-template-columns: repeat(2, minmax(0, 1fr))
+    &.has-unit
+      grid-template-columns: repeat(3, minmax(0, 1fr))
+  .component-row, .submit-row
+    display: grid
+    align-items: end
+    grid-template-columns: minmax(0, 1fr) max-content
+    gap: .5rem
+  .search-button
+    font-weight: 700
+  .error
+    color: #8c2525
+    margin: 0
 </style>

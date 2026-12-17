@@ -118,16 +118,22 @@ def upload_dataset():
             uploader_email=uploader_info["email"],
             auxiliary_files=auxiliary_files
             )
-        manage.add_dataset(dataset, database_name=database_name)
+        external = auxiliary.external_log_uploads(dataset, auxiliary_files)
+        with auxiliary.saved_uploads(dataset, external, perform_backup):
+            manage.add_dataset(dataset, database_name=database_name)
 
+        backup_status = {"attempted": bool(perform_backup), "succeeded": False}
         if perform_backup:
             try:
-                backups.git_backup()
+                result = backups.git_backup()
+                backup_status["succeeded"] = not (isinstance(result, dict) and result.get("skipped"))
             except OSError as e:
                 from cmccdb_schema.logging_helpers import get_logger
                 logger = get_logger('uploads')
-                logger.exception("Backup failed, maybe")
-        return {'dataset_id':dataset.dataset_id}
+                logger.exception("GitHub backup failed after database upload")
+                backup_status["error"] = "Database upload succeeded, but GitHub backup failed; retry the normal backup process."
+        return {'dataset_id':dataset.dataset_id, 'auxiliary_files':sorted(external),
+                'github_backup':backup_status}
     except Exception as error:  # pylint: disable=broad-except
         return flask.abort(handlers.make_error_response(error, 406))
 

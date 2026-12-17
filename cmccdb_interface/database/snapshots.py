@@ -226,6 +226,94 @@ def bootstrap(engine):
                 schema_updates.record_version(connection)
 
 
+def _capture_external_files(connection, directory):
+    """Snapshot files referenced by the same visible reaction rows as the SQL dump."""
+    from cmccdb_schema.proto import reaction_pb2
+    from ..client.auxiliary import _data_messages, _local_path, _attachment_file
+    from urllib.parse import urlsplit
+    files = {}
+    if not connection.scalar(text("SELECT to_regclass('cmccdb.reaction')")):
+        return []
+    rows = connection.execute(text('SELECT d.dataset_id, r.proto FROM cmccdb.reaction r '
+                                   'JOIN cmccdb.dataset d ON d.id=r.dataset_id'))
+    for dataset_id, body in rows:
+        for data in _data_messages(reaction_pb2.Reaction.FromString(bytes(body))):
+            if data.WhichOneof('kind') != 'url':
+                continue
+            parts = urlsplit(data.url)
+            if parts.scheme or parts.netloc:
+                continue
+            relative = _local_path(data.url)
+            source = _attachment_file(relative, dataset_id) if relative is not None else None
+            if source is None:
+                raise ValueError('Snapshot requires the missing/ambiguous auxiliary file: ' + data.url)
+            name = 'auxiliary/' + relative.as_posix()
+            content = source.read_bytes()
+            checksum = hashlib.sha256(content).hexdigest()
+            if name in files and files[name]['sha256'] != checksum:
+                raise ValueError('Auxiliary file changed during snapshot: ' + data.url)
+            target = directory / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.write_bytes(content)
+            target.chmod(0o600)
+            files[name] = dict(file=name, url=data.url, dataset_id=dataset_id,
+                               sha256=checksum, bytes=len(content))
+    return sorted(files.values(), key=lambda item:item['file'])
+
+
+def _snapshot_auxiliary_path(directory, item):
+    name = item['file']
+    path = directory / name
+    if (not isinstance(name, str) or not name.startswith('auxiliary/') or
+            any(part in {'.', '..'} or part.startswith('.') for part in Path(name).parts) or
+            not path.resolve().is_relative_to(directory.resolve()) or path.is_symlink() or
+            not path.is_file()):
+        raise ValueError('Invalid snapshot auxiliary file')
+    if path.stat().st_size != item['bytes'] or _digest(path) != item['sha256']:
+        raise ValueError('Snapshot auxiliary checksum mismatch: ' + name)
+    return path
+
+
+def _restore_external_files(directory, items):
+    """Restore absent files without overwriting existing dataset assets."""
+    from . import backups
+    from ..client.auxiliary import _local_path, _attachment_file
+    # Validate the whole archive before touching application files.
+    sources = [(item, _snapshot_auxiliary_path(directory, item)) for item in items]
+    created = []
+    try:
+        for item, source in sources:
+            relative = _local_path(item['url'])
+            if relative is None:
+                raise ValueError('Invalid restored auxiliary URL')
+            existing = _attachment_file(relative, item['dataset_id'])
+            if existing is not None:
+                if _digest(existing) != item['sha256']:
+                    raise ValueError('Restored auxiliary conflicts with an existing file: ' + item['url'])
+                continue
+            root = Path(backups.BACKUP_DIR).resolve()
+            target = root.joinpath(*relative.parts)
+            if not target.resolve().is_relative_to(root) or target.is_symlink():
+                raise ValueError('Restored auxiliary escapes storage')
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                with target.open('xb') as handle:
+                    created.append(target)
+                    handle.write(source.read_bytes())
+                    handle.flush();os.fsync(handle.fileno())
+                target.chmod(0o600)
+            except FileExistsError:
+                raise ValueError('Existing or ambiguous auxiliary file; no overwrite: ' + item['url'])
+        return len(items)
+    except BaseException:
+        for path in created:path.unlink(missing_ok=True)
+        raise
+
+
+def _zip_members(data):
+    return ['database.dump', 'schema.pb', 'manifest.json'] + [item['file'] for item in data.get('auxiliary_files', [])]
+
+
 def create(engine, database, connection=None, *, legacy=False):
     snapshot_id = str(uuid.uuid4())
     directory = _directory(snapshot_id)
@@ -253,6 +341,7 @@ def create(engine, database, connection=None, *, legacy=False):
             dump.chmod(0o600)
             reaction_cache = _capture_reaction_cache(connection)
             tables = inventory(connection)
+            auxiliary_files = _capture_external_files(connection, directory)
             extensions = dict(connection.execute(text('SELECT extname, extversion FROM pg_extension')).all())
             sequences = []
             for schema, name in connection.execute(text("SELECT schemaname, sequencename FROM pg_sequences WHERE schemaname NOT LIKE 'pg_%'")).all():
@@ -261,7 +350,7 @@ def create(engine, database, connection=None, *, legacy=False):
                 # sequence existence; nextval safety is checked against table ownership below.
                 sequences.append(schema + '.' + name)
         _run([tool('pg_restore'), '--list', str(dump)])
-        manifest = {'format': 'cmccdb-postgresql-custom-v1', 'id': snapshot_id,
+        manifest = {'format': 'cmccdb-postgresql-custom-v2', 'id': snapshot_id,
                     'created_at': datetime.now(timezone.utc).isoformat(), 'database': database,
                     'server_version': server, 'pg_dump_version': version, 'extensions': extensions,
                     'dump_sha256': _digest(dump), 'schema_sha256': _digest(directory / 'schema.pb'),
@@ -269,12 +358,12 @@ def create(engine, database, connection=None, *, legacy=False):
                     'reaction_cache': reaction_cache,
                     'schema_descriptor_source': 'tracked database descriptor' if baseline is not None else (
                         'unavailable; use archived old source' if legacy else 'installed untracked descriptor'),
-                    'tables': tables, 'sequences': sorted(sequences),
+                    'tables': tables, 'sequences': sorted(sequences), 'auxiliary_files': auxiliary_files,
                     'verified': True, 'verification': 'archive-readable, checksummed; restore verification is separate',
-                    'scope': 'Database data, schemas, indexes, constraints, sequences, extensions and large objects. Cluster roles, credentials, application source and external files are separate.'}
+                    'scope': 'Database data, schemas, indexes, constraints, sequences, extensions, large objects and referenced local auxiliary files. Cluster roles, credentials, application source and remote URLs are separate.'}
         _atomic_json(directory / 'manifest.json', manifest)
         with zipfile.ZipFile(directory / 'backup.zip.part', 'w', compression=zipfile.ZIP_STORED) as archive:
-            for name in ['database.dump', 'schema.pb', 'manifest.json']:
+            for name in _zip_members(manifest):
                 archive.write(directory / name, name)
         (directory / 'backup.zip.part').chmod(0o600)
         (directory / 'backup.zip.part').replace(directory / 'backup.zip')
@@ -290,12 +379,14 @@ def create(engine, database, connection=None, *, legacy=False):
 def manifest(snapshot_id):
     directory = _directory(snapshot_id)
     data = json.loads((directory / 'manifest.json').read_text())
-    if data['format'] != 'cmccdb-postgresql-custom-v1' or not data['verified']:
+    if data['format'] not in {'cmccdb-postgresql-custom-v1', 'cmccdb-postgresql-custom-v2'} or not data['verified']:
         raise ValueError('Snapshot is not complete')
     if data.get('binary_tables'):
         raise ValueError('Experimental binary cartridge snapshots cannot be restored; create a new native-cache snapshot')
     if _digest(directory / 'database.dump') != data['dump_sha256'] or _digest(directory / 'schema.pb') != data['schema_sha256']:
         raise ValueError('Snapshot checksum mismatch')
+    for item in data.get('auxiliary_files', []):
+        _snapshot_auxiliary_path(directory, item)
     return data
 
 
@@ -306,7 +397,7 @@ def create_verified(engine, database, connection=None, *, legacy=False):
     _atomic_json(_directory(data['id']) / 'manifest.json', data)
     # Republish the downloadable manifest along with the unchanged dump.
     with zipfile.ZipFile(_directory(data['id']) / 'backup.zip.part', 'w', compression=zipfile.ZIP_STORED) as archive:
-        for name in ['database.dump', 'schema.pb', 'manifest.json']:
+        for name in _zip_members(data):
             archive.write(_directory(data['id']) / name, name)
     (_directory(data['id']) / 'backup.zip.part').chmod(0o600)
     (_directory(data['id']) / 'backup.zip.part').replace(_directory(data['id']) / 'backup.zip')
@@ -376,7 +467,9 @@ def restore(snapshot_id):
                                  json.dumps(differences, sort_keys=True))
         finally:
             engine.dispose()
+        auxiliary_verified = _restore_external_files(_directory(snapshot_id), data.get('auxiliary_files', []))
         result = {'snapshot_id': snapshot_id, 'database': destination, 'verified': True,
+                  'auxiliary_files_verified': auxiliary_verified,
                   'tables_verified': len(tables), 'rows_verified': sum(t['rows'] for t in tables.values())}
         _atomic_json(_directory(snapshot_id) / ('restore-' + destination + '.json'), result)
         return result

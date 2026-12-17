@@ -70,6 +70,14 @@ class AuxiliaryTests(unittest.TestCase):
         self.reaction.observations.add().image.url = "missing.png"
         self.assertEqual(self.get("missing.png").status_code, 404)
 
+    def test_review_bundle_serves_separately_from_scientific_aux(self):
+        relative='review_reports/cmcc_dataset-'+'a'*32+'/bundle-123/log.json.gz'
+        report=self.root/relative;report.parent.mkdir(parents=True);report.write_bytes(b'complete review')
+        self.reaction.provenance.reaction_metadata['extraction_log'].url=relative
+        response=self.get(relative);self.addCleanup(response.close)
+        self.assertEqual(response.status_code,200);self.assertEqual(response.data,b'complete review')
+        self.assertFalse((self.root/'aux/log.json.gz').exists())
+
     def test_no_record(self):
         self.fetch.return_value = None
         self.assertEqual(self.get("raw.csv").status_code, 404)

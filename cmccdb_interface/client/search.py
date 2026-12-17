@@ -156,13 +156,13 @@ def run_query():
     """
     database_name = flask.request.args.get("database")
 
-    commands, limit = build_query()
     try:
+        commands, limit = build_query()
         if len(commands) == 0:
             raise ValueError("no query defined")
         return flask.jsonify(query.run_query(commands, limit=limit, database_name=database_name, prep_json=True))
-    except Exception as error:
-        return flask.abort(handlers.make_error_response(error, 400))
+    except (ValueError, TypeError, KeyError, query.QueryException) as error:
+        return flask.jsonify(message=str(error)), 400
 
 
 def build_query() -> Tuple[List[query.ReactionQueryBase], Optional[int]]:
@@ -188,6 +188,8 @@ def build_query() -> Tuple[List[query.ReactionQueryBase], Optional[int]]:
     liquid_assisted = flask.request.args.get("liquid_assisted")
     if limit is None:
         limit = MAX_RESULTS
+    elif not limit.isdecimal() or int(limit) < 1:
+        raise ValueError("Result limit must be a positive integer")
     else:
         limit = min(int(limit), MAX_RESULTS)
     queries = []
@@ -203,10 +205,13 @@ def build_query() -> Tuple[List[query.ReactionQueryBase], Optional[int]]:
         queries.append(query.ReactionYieldQuery(min_yield, max_yield))
     if dois is not None:
         queries.append(query.DoiQuery(dois.split(",")))
-    if treatment_type is not None:
-        queries.append(
-            query.TreatmentQuery(treatment_type.split(","), liquid_assisted)
-        )
+    options = {key: value.strip() for key in query.TreatmentQuery.FILTER_PARAMETERS
+               if (value := flask.request.args.get(key)) and value.strip()}
+    if not any(key in options for key in ('frequency_min', 'frequency_max')):
+        options.pop('frequency_unit', None)
+    if treatment_type or liquid_assisted or options:
+        queries.append(query.TreatmentQuery(treatment_type.split(",") if treatment_type else (),
+                                            liquid_assisted or None, **options))
     if components:
         predicates = []
         for component in components:
@@ -216,11 +221,28 @@ def build_query() -> Tuple[List[query.ReactionQueryBase], Optional[int]]:
             predicates.append(query.ReactionComponentPredicate(pattern, target, mode))
         kwargs = {}
         if use_stereochemistry is not None:
-            kwargs["do_chiral_sss"] = use_stereochemistry
+            kwargs["do_chiral_sss"] = use_stereochemistry.strip().lower() in {"true", "1", "yes"}
         if similarity is not None:
             kwargs["tanimoto_threshold"] = float(similarity)
         queries.append(query.ReactionComponentQuery(predicates, **kwargs))
     return queries, limit
+
+@bp.route("/api/advanced-query", methods=["GET"])
+def advanced_query_reference():
+    """Describe the same endpoint used by the advanced search builder."""
+    ball_milling = {"Conditions": {"Mechanochemistry": {"Type": {"allowedValues": "BALL_MILL"}}}}
+    hand_grinding = {"Conditions": {"Mechanochemistry": {"Type": {"allowedValues": "HAND_GRIND"}}}}
+    return flask.jsonify(
+        endpoint="/api/advanced-query",
+        method="POST",
+        content_type="application/json",
+        query_parameters={"database": "Database selection", "limit": "1 to 1000 results"},
+        composition="All filters in one search object must match. A $or array matches any of its search objects.",
+        examples={"all_filters": {"Conditions": {"Mechanochemistry": {
+            "BallMaterial": "contains steel", "Frequency": {"Value": ">=25", "Units": {"allowedValues": "HERTZ"}}
+        }}}, "alternative_groups": {"$or": [ball_milling, hand_grinding]}},
+    )
+
 
 @bp.route("/api/advanced-query", methods=["POST"])
 def advanced_query():

@@ -24,6 +24,7 @@ export default {
   components: {
     AdvancedSearchInput
   },
+  props: { showSubmit: {type: Boolean, default: true} },
   emits: ["updateSearch"],
   data() {
     return {
@@ -388,8 +389,11 @@ export default {
       return result;
     },
 
+    getQuery() {
+      return this.prepQueryJSON(this.queryData)
+    },
     updateSearch() {
-      this.$emit('updateSearch', this.prepQueryJSON(this.queryData))
+      this.$emit('updateSearch', this.getQuery())
     }
   },
 
@@ -430,7 +434,7 @@ export default {
         @removeField='handleRemoveField'
       )
 
-button(@click='updateSearch' :disabled='!!loadError') Search
+button(v-if='showSubmit' @click='updateSearch' :disabled='!!loadError') Search
       
 </template>
 
@@ -439,7 +443,6 @@ button(@click='updateSearch' :disabled='!!loadError') Search
 @import '@/styles/transition'
 @import '@/styles/tabs'
 .search-options
-  min-height: 90vh
   width: 100%
   min-width: 0
   .search-segment

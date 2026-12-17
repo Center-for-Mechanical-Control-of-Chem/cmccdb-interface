@@ -760,89 +760,117 @@ class DoiQuery(ReactionQueryBase):
 
 
 class TreatmentQuery(ReactionQueryBase):
-    """Looks up reactions by Mechanochemical treatment."""
+    """Match all supplied filters on the same mechanochemistry conditions."""
 
-    valid_treatments = list(reaction_pb2.MechanochemistryConditions.MechanochemistryType.keys())
+    valid_treatments = set(reaction_pb2.MechanochemistryConditions.MechanochemistryType.keys())
+    FILTER_PARAMETERS = (
+        'frequency_min', 'frequency_max', 'frequency_unit', 'duration_min', 'duration_max',
+        'g_force_min', 'g_force_max', 'ball_material', 'jar_material', 'model_name', 'number_of_balls',
+    )
+    TEXT_COLUMNS = {'ball_material': 'ball_material', 'jar_material': 'cell_material', 'model_name': 'model_name'}
+    MEASUREMENTS = {
+        'frequency': ('frequency', 'frequency', {'HERTZ': 60, 'RPM': 1}),
+        'duration': ('time', 'duration', {'SECOND': 1, 'MINUTE': 60, 'HOUR': 3600, 'DAY': 86400}),
+        'g_force': ('gravitational_acceleration', 'g_force', {'STANDARD_GRAVITATIONAL_ACCELERATION': 1}),
+    }
 
-    def __init__(self, treatments: List[str], liquid_assisted:Optional[bool]=None) -> None:
-        """Initializes the query.
-
-        Args:
-            dois: List of DOIs.
-        """
+    def __init__(self, treatments=(), liquid_assisted=None, **filters):
         self._treatments = [value.strip().upper() for value in treatments]
+        self._liquid_assisted = liquid_assisted
         if isinstance(liquid_assisted, str):
             value = liquid_assisted.strip().lower()
             if value not in {'true', 'false', '1', '0', 'yes', 'no'}:
-                raise QueryException('liquid_assisted must be true or false')
-            liquid_assisted = value in {'true', '1', 'yes'}
-        self._liquid_assisted = liquid_assisted
+                raise QueryException('Liquid-assisted grinding must be Yes or No')
+            self._liquid_assisted = value in {'true', '1', 'yes'}
+        self._filters = filters
 
-    def json(self) -> str:
-        """Returns a JSON representation of the query."""
-        return json.dumps({
-            "treatment_type": self._treatments,
-            "liquid_assisted": self._liquid_assisted
-        })
+    def json(self):
+        return json.dumps(dict(self._filters, treatment_type=self._treatments,
+                               liquid_assisted=self._liquid_assisted))
 
-    def validate(self) -> None:
-        """Checks the query for correctness.
+    def validate(self):
+        for treatment in self._treatments:
+            if treatment not in self.valid_treatments:
+                raise QueryException(f'Invalid treatment type: {treatment}')
+        if self._filters.get('frequency_unit', 'HERTZ') not in {'HERTZ', 'RPM'}:
+            raise QueryException('Frequency units must be Hz or RPM')
+        for name in self.MEASUREMENTS:
+            bounds = [self._number(self._filters[key], name.replace('_', ' '))
+                      for key in (name + '_min', name + '_max') if key in self._filters]
+            if len(bounds) == 2 and bounds[0] > bounds[1]:
+                raise QueryException(f'The {name.replace("_", " ")} minimum exceeds the maximum')
+        if 'number_of_balls' in self._filters:
+            count = self._filters['number_of_balls']
+            if not isinstance(count, str) or not re.fullmatch(r'[0-9]{1,10}', count) or int(count) > 2147483647:
+                raise QueryException('Number of balls must be a nonnegative whole number')
+        for key in self.TEXT_COLUMNS:
+            if key in self._filters and (not isinstance(self._filters[key], str) or len(self._filters[key]) > 200):
+                raise QueryException(f'{key.replace("_", " ").capitalize()} must be at most 200 characters')
 
-        Raises:
-            QueryException if the query is not valid.
-        """
+    @staticmethod
+    def _number(raw, label):
+        try:
+            number = float(raw)
+        except (ValueError, TypeError) as error:
+            raise QueryException(f'{label.capitalize()} must be a nonnegative number') from error
+        if not math.isfinite(number) or number < 0:
+            raise QueryException(f'{label.capitalize()} must be a nonnegative number')
+        return number
 
-        valid_treatments = set(self.valid_treatments)
-        for i, treatment in enumerate(self._treatments):
-            if treatment not in valid_treatments:
-                raise QueryException(f"invalid treatment type: {treatment}")
-            # if doi != parsed:
-            #     # Trim the DOI as needed to match the database contents.
-            #     logger.info(f"Updating DOI: {doi} -> {parsed}")
-            #     self._dois[i] = parsed
-
-    def run(self, cursor: psycopg2.extensions.cursor,
-            format_results: bool = None,
-            query_props: List[str] = None,
-            limit: int = None
-            ) -> List[Result]:
-        """Runs the query.
-
-        Args:
-            cursor: psycopg2 cursor.
-            limit: Integer maximum number of matches. If None (the default), no
-                limit is set.
-
-        Returns:
-            List of Result instances.
-        """
-        components = [
-            sql.SQL(
-                f"""
-                SELECT DISTINCT dataset.dataset_id, reaction.reaction_id, reaction.proto
-                FROM {constants.SCHEMA_NAME}.reaction
-                JOIN dataset ON dataset.id = reaction.dataset_id
-                JOIN {constants.SCHEMA_NAME}.reaction_conditions on reaction_conditions.reaction_id = reaction.id
-                JOIN {constants.SCHEMA_NAME}.mechanochemistry_conditions on mechanochemistry_conditions.reaction_conditions_id = reaction_conditions.id
-                WHERE CAST(mechanochemistry_conditions.type AS text) = ANY (%s)"""
-            )
-        ]
-        args = [self._treatments]
+    def _statement(self, limit=None):
+        joins, terms, parameters = [], [], []
+        schema = constants.SCHEMA_NAME
+        if len(self._treatments) == 1:
+            terms.append('CAST(mc.type AS text) = %s')
+            parameters.append(self._treatments[0])
+        elif self._treatments:
+            # Previously shared lookup URLs can still select treatment types by list.
+            terms.append('CAST(mc.type AS text) = ANY (%s)')
+            parameters.append(self._treatments)
         if self._liquid_assisted is not None:
-            components.append(sql.SQL(" AND mechanochemistry_conditions.liquid_assisted IS NOT DISTINCT FROM %s"))
-            args.append(self._liquid_assisted)
+            terms.append('mc.liquid_assisted IS NOT DISTINCT FROM %s')
+            parameters.append(self._liquid_assisted)
+        for key, column in self.TEXT_COLUMNS.items():
+            if key in self._filters:
+                terms.append(f'POSITION(lower(%s) IN lower(mc.{column})) > 0')
+                parameters.append(self._filters[key])
+        if 'number_of_balls' in self._filters:
+            terms.append('mc.number_of_balls = %s')
+            parameters.append(int(self._filters['number_of_balls']))
+        for alias, (table, field, units) in self.MEASUREMENTS.items():
+            bounds = [(operator, self._filters[key]) for key, operator in
+                      ((alias + '_min', '>='), (alias + '_max', '<=')) if key in self._filters]
+            if not bounds:
+                continue
+            joins.append(f'JOIN {schema}.{table} AS {alias} ON {alias}.mechanochemistry_conditions_id = mc.id '
+                         f"AND {alias}.cmccdb_schema_context = 'MechanochemistryConditions.{field}'")
+            cases = ' '.join(f"WHEN '{unit}' THEN {factor}" for unit, factor in units.items())
+            normalized = f"({alias}.value * CASE CAST({alias}.units AS text) {cases} END)"
+            scale = {'frequency': self.MEASUREMENTS['frequency'][2][self._filters.get('frequency_unit', 'HERTZ')],
+                     'duration': 60, 'g_force': 1}[alias]
+            for operator, bound in bounds:
+                terms.append(f'{normalized} {operator} %s')
+                parameters.append(float(bound) * scale)
+        statement = f"""
+            SELECT DISTINCT dataset.dataset_id, reaction.reaction_id, reaction.proto
+            FROM {schema}.reaction
+            JOIN {schema}.dataset ON dataset.id = reaction.dataset_id
+            JOIN {schema}.reaction_conditions rc ON rc.reaction_id = reaction.id
+            JOIN {schema}.mechanochemistry_conditions mc ON mc.reaction_conditions_id = rc.id
+        """
+        statement += '\n' + '\n'.join(joins)
+        if terms:
+            statement += '\nWHERE ' + ' AND '.join(terms)
+        statement += '\nORDER BY dataset.dataset_id, reaction.reaction_id'
         if limit:
-            components.append(sql.SQL(" LIMIT %s"))
-            args.append(limit)
-        query = sql.Composed(components).join("")
-        logger.info("Running SQL command:%s", cursor.mogrify(query.as_string(cursor.connection), args).decode())
-        cursor.execute(query, args)
-        return fetch_results(
-            cursor,
-            format_results=format_results,
-            query_props=query_props,
-            limit=limit
-        )
+            statement += '\nLIMIT %s'
+            parameters.append(limit)
+        return statement, parameters
+
+    def run(self, cursor, format_results=None, query_props=None, limit=None):
+        statement, parameters = self._statement(limit)
+        cursor.execute(statement, parameters)
+        return fetch_results(cursor, format_results=format_results, query_props=query_props, limit=limit)
 
 
 class ReactionComponentQuery(ReactionQueryBase):
@@ -1315,8 +1343,9 @@ JOIN {constants.SCHEMA_NAME}.dataset ON dataset.id = reaction.dataset_id
         )
 
 class AdvancedSearchQuery(ComposedQuery):
-    def __init__(self, components):
+    def __init__(self, components, *, alternatives=()):
         self.components = components
+        self.alternatives = alternatives
 
     @classmethod
     def flatten_json_tree(cls, js:dict):
@@ -1343,12 +1372,35 @@ class AdvancedSearchQuery(ComposedQuery):
     def from_json(cls, js):
         if not isinstance(js, dict) or not js:
             raise ValueError("Supply a nonempty search object")
+        if '$or' in js:
+            groups = js['$or']
+            if set(js) != {'$or'} or not isinstance(groups, list) or not 2 <= len(groups) <= 8:
+                raise ValueError('Supply 2 to 8 alternative search groups in a $or array')
+            if any(not isinstance(group, dict) or '$or' in group for group in groups):
+                raise ValueError('Each alternative must be a search object')
+            alternatives = [cls.from_json(group) for group in groups]
+            if sum(len(group.components) for group in alternatives) > 128:
+                raise ValueError('Supply at most 128 search values across all groups')
+            return cls([], alternatives=alternatives)
         paths = cls.flatten_json_tree(js)
         if not paths or len(paths) > 128 or any(len(path) > 32 for path, _ in paths):
             raise ValueError("Supply 1 to 128 search values with paths no deeper than 32 fields")
         return cls([SchemaQueryFragment.from_path(path, value) for path, value in paths])
 
-    def _statement(self):
+    def validate(self):
+        if self.alternatives:
+            for alternative in self.alternatives:
+                alternative.validate()
+        else:
+            super().validate()
+
+    def _statement(self, *, ordered=True):
+        if self.alternatives:
+            queries = [alternative._statement(ordered=False) for alternative in self.alternatives]
+            statement = '\nUNION\n'.join(query for query, _ in queries)
+            return statement + '\nORDER BY 1, 2', [
+                parameter for _, parameters in queries for parameter in parameters
+            ]
         # Preserve each repeated item and protobuf relationship context. Predicates
         # on one measurement must not be satisfied by different measurements.
         aliases, joins, conditions, parameters = {}, [], [], []
@@ -1369,8 +1421,9 @@ class AdvancedSearchQuery(ComposedQuery):
         for component in self.components:
             parameters.extend(component.parameters())
         statement = (self.select_header + '\n' + '\n'.join(joins) + '\nWHERE '
-                     + ' AND '.join(f'({condition})' for condition in conditions)
-                     + '\nORDER BY dataset.dataset_id, reaction.reaction_id')
+                     + ' AND '.join(f'({condition})' for condition in conditions))
+        if ordered:
+            statement += '\nORDER BY dataset.dataset_id, reaction.reaction_id'
         return statement, parameters
 
     def to_query_components(self):

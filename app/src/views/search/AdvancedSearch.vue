@@ -40,7 +40,10 @@ export default {
       queryDisplay: "",
       traceback: "",
       requestId: 0,
-      hasSearched: false
+      hasSearched: false,
+      groups: [1],
+      activeGroup: 1,
+      nextGroup: 2
     }
   },
   methods: {
@@ -85,6 +88,32 @@ export default {
         if (requestId === this.requestId) this.loading = false;
       }
     },
+    addGroup() {
+      if (this.groups.length >= 8) return
+      this.activeGroup = this.nextGroup++
+      this.groups.push(this.activeGroup)
+    },
+    removeGroup(id) {
+      this.groups = this.groups.filter(group => group !== id)
+      if (this.activeGroup === id) this.activeGroup = this.groups[0]
+    },
+    runGroups() {
+      const queries = this.groups.map(id => {
+        const ref = this.$refs["group-" + id]
+        return (Array.isArray(ref) ? ref[0] : ref)?.getQuery() || {}
+      })
+      const empty = queries.findIndex(query => !Object.keys(query).length)
+      if (empty !== -1) {
+        this.requestId++
+        this.loading = false
+        this.queryDisplay = ""
+        this.searchResults = []
+        this.traceback = "Enter at least one filter in every search group."
+        this.activeGroup = this.groups[empty]
+        return
+      }
+      this.updateSearchOptions(queries.length === 1 ? queries[0] : {"$or": queries})
+    },
     updateSearchOptions(searchResults) {
       this.searchParams = searchResults;
       if (this.saveSearch) {
@@ -112,9 +141,20 @@ export default {
   .search-options-container(:class='showOptions ? "slide-out" : "hidden"')
     .title Filters & Options
     .options-holder
+      p.search-help All filters within a group must match. A reaction can match any group.
+      a(href="/api/advanced-query" target="_blank" rel="noopener noreferrer") Search API reference
+      .group-actions
+        button(type="button" v-for="(id, index) in groups" :key="id" :aria-pressed="activeGroup === id" @click="activeGroup = id") Group {{ index + 1 }}
+        button(type="button" :disabled="groups.length >= 8" @click="addGroup") Add OR group
+        button(type="button" v-if="groups.length > 1" @click="removeGroup(activeGroup)") Remove current group
       FullSchemaSearch(
-        @updateSearch='updateSearchOptions'
+        v-for="id in groups"
+        v-show="activeGroup === id"
+        :key="id"
+        :ref="'group-' + id"
+        :show-submit="false"
       )
+      button.advanced-submit(type="button" @click="runGroups") Search
       label.query-preview
         input.boolean-value(type='checkbox' v-model='saveSearch')
         | Show search JSON without running
@@ -154,6 +194,16 @@ export default {
     pre
       white-space: pre-wrap
       overflow-wrap: anywhere
+  .group-actions
+    display: flex
+    flex-wrap: wrap
+    gap: .35rem
+    margin: .65rem 0
+    [aria-pressed="true"]
+      font-weight: 700
+      outline: 1px solid currentColor
+  .advanced-submit
+    margin-top: .65rem
   .query-preview
     display: flex
     gap: 0.5rem
