@@ -276,6 +276,7 @@ def render_results():
             raise ValueError("Results JSON not received")
         if isinstance(result_json, str):
             result_json = json.loads(result_json)
+        flask.session.pop("dev_search_filters", None)
         flask.session['cached_search_results'] = result_json
         return flask.redirect('/display-results')
     except Exception as error:
@@ -283,9 +284,14 @@ def render_results():
 
 @bp.route("/api/search/cached-search-results")
 def cached_search_results():
-    res = flask.session['cached_search_results']
-    #TODO: optionally clear these results
-    return flask.jsonify(res)
+    filters = flask.session.get("dev_search_filters")
+    if filters is not None:
+        from .edit import dev_endpoints_enabled
+        if not dev_endpoints_enabled() and os.environ.get("CMCCDB_PREVIEW_PROBES") != "true":
+            flask.abort(404)
+        command = query.AdvancedSearchQuery.from_json(filters)
+        return flask.jsonify(query.run_query(command, limit=MAX_RESULTS, prep_json=True))
+    return flask.jsonify(flask.session.get("cached_search_results", []))
 
 
 @bp.route("api/ketcher/molfile", methods=["POST"])

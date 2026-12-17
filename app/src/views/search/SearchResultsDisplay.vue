@@ -47,10 +47,8 @@ export default {
   methods: {
     async getSearchResults() {
       this.loading = true 
-      // get raw url query string
-      console.log("GET: ", `/api/cached-search-results`)
       try {
-        const res = await fetch(`/api/cached-search-results`, {method: "GET"})
+        const res = await fetch(`/api/search/cached-search-results`, {method: "GET"})
         this.searchResults = await res.json()
         // unpack protobuff for each reaction in results
         this.searchResults.forEach((reaction) => {
